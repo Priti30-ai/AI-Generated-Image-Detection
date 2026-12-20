@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { predictImage } from "../services/api";
+import { predictImage, fetchImageFromUrl } from "../services/api";
 import "../styles/ImageUpload.css";
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
@@ -232,25 +232,63 @@ function ImageUpload({ onPredictionSuccess }) {
   // URL Loader handler
   const handleLoadUrl = async (e) => {
     e.preventDefault();
-    if (!imageUrlInput.trim()) return;
+    const trimmedUrl = imageUrlInput.trim();
+    if (!trimmedUrl) return;
 
     setIsLoading(true);
     setErrorMessage("");
 
     try {
-      const response = await fetch(imageUrlInput);
-      if (!response.ok) throw new Error("Could not download image from the provided URL.");
+      let blob;
+      if (trimmedUrl.startsWith("data:image/")) {
+        const response = await fetch(trimmedUrl);
+        if (!response.ok) {
+          throw new Error("Could not decode the provided image data URL.");
+        }
+        blob = await response.blob();
+      } else {
+        blob = await fetchImageFromUrl(trimmedUrl);
+      }
 
-      const blob = await response.blob();
-      if (!blob.type.startsWith("image/")) {
+      if (!blob || !blob.type || !blob.type.startsWith("image/")) {
         throw new Error("URL does not point to a valid image.");
       }
 
-      handleFileSelection(blob, "web-image.jpg");
+      const extMap = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "image/bmp": "bmp",
+        "image/tiff": "tiff",
+        "image/avif": "avif",
+      };
+      const ext = extMap[blob.type.toLowerCase()] || "jpg";
+      handleFileSelection(blob, `web-image.${ext}`);
       setImageUrlInput("");
     } catch (err) {
       console.error("URL load error:", err);
-      setErrorMessage(err.message || "Failed to load image from URL. CORS restrictions may apply to external links.");
+      let message = "Failed to load image from URL.";
+
+      if (err.response?.data instanceof Blob) {
+        try {
+          const text = await err.response.data.text();
+          const parsed = JSON.parse(text);
+          if (parsed?.detail) {
+            message = parsed.detail;
+          }
+        } catch {
+          // Ignore JSON parse failures and use fallback below
+        }
+      } else if (err.response?.data?.detail) {
+        message = err.response.data.detail;
+      } else if (err.request && !err.response) {
+        message = "Failed to connect to backend server. Ensure FastAPI backend is running.";
+      } else if (err.message) {
+        message = err.message;
+      }
+
+      setErrorMessage(message);
     } finally {
       setIsLoading(false);
     }
@@ -318,6 +356,7 @@ function ImageUpload({ onPredictionSuccess }) {
             className={`tab-btn ${activeTab === "upload" ? "active" : ""}`}
             onClick={() => {
               stopCamera();
+              setErrorMessage("");
               setActiveTab("upload");
             }}
           >
@@ -329,6 +368,7 @@ function ImageUpload({ onPredictionSuccess }) {
             className={`tab-btn ${activeTab === "camera" ? "active" : ""}`}
             onClick={() => {
               activeTabRef.current = "camera";
+              setErrorMessage("");
               setActiveTab("camera");
               startCamera();
             }}
@@ -341,6 +381,7 @@ function ImageUpload({ onPredictionSuccess }) {
             className={`tab-btn ${activeTab === "url" ? "active" : ""}`}
             onClick={() => {
               stopCamera();
+              setErrorMessage("");
               setActiveTab("url");
             }}
           >
@@ -352,6 +393,7 @@ function ImageUpload({ onPredictionSuccess }) {
             className={`tab-btn ${activeTab === "samples" ? "active" : ""}`}
             onClick={() => {
               stopCamera();
+              setErrorMessage("");
               setActiveTab("samples");
             }}
           >
@@ -413,10 +455,11 @@ function ImageUpload({ onPredictionSuccess }) {
             value={imageUrlInput}
             onChange={(e) => setImageUrlInput(e.target.value)}
             className="url-input"
+            disabled={isLoading}
             required
           />
           <button type="submit" className="url-btn" disabled={isLoading || !imageUrlInput.trim()}>
-            Load Image
+            {isLoading ? "Loading..." : "Load Image"}
           </button>
         </form>
       )}

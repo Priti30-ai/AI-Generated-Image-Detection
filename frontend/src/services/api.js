@@ -24,6 +24,20 @@ export async function predictImage(file) {
 }
 
 /**
+ * Fetches an external public image URL via the FastAPI backend to avoid CORS issues.
+ * @param {string} url - Direct public image URL
+ * @returns {Promise<Blob>}
+ */
+export async function fetchImageFromUrl(url) {
+  const response = await apiClient.post(
+    "/fetch-image",
+    { url },
+    { responseType: "blob" }
+  );
+  return response.data;
+}
+
+/**
  * Pings backend health endpoint.
  * @returns {Promise<{status: string}>}
  */
@@ -34,5 +48,6 @@ export async function checkHealth() {
 
 export default {
   predictImage,
+  fetchImageFromUrl,
   checkHealth,
 };

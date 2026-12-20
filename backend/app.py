@@ -1,11 +1,17 @@
 import os
 import sys
 import io
+import ipaddress
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
 from contextlib import asynccontextmanager
 
 from PIL import Image, UnidentifiedImageError
-from fastapi import FastAPI, File, UploadFile, HTTPException, status
+from fastapi import FastAPI, File, UploadFile, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 import tensorflow as tf
 
 
@@ -29,6 +35,171 @@ MODEL_PATH = os.path.join(
 )
 
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
+URL_FETCH_TIMEOUT = 15  # seconds
+MAX_REDIRECTS = 5
+PIL_FORMAT_TO_MIME = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+    "GIF": "image/gif",
+    "BMP": "image/bmp",
+    "TIFF": "image/tiff",
+    "ICO": "image/x-icon",
+    "MPO": "image/jpeg",
+}
+
+
+class ImageUrlRequest(BaseModel):
+    url: str
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _validate_public_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    parsed = urllib.parse.urlparse(url)
+
+    if parsed.scheme not in ("http", "https"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only http:// and https:// image URLs are supported.",
+        )
+
+    if not parsed.hostname:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image URL: missing hostname.",
+        )
+
+    try:
+        addr_info = socket.getaddrinfo(
+            parsed.hostname,
+            parsed.port or (443 if parsed.scheme == "https" else 80),
+            type=socket.SOCK_STREAM,
+        )
+    except socket.gaierror:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Could not resolve host '{parsed.hostname}'.",
+        )
+
+    for info in addr_info:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if not ip_obj.is_global:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Access to private, loopback, or non-public URLs is not allowed.",
+            )
+
+    return url
+
+
+def _download_image_bytes(raw_url: str) -> tuple[bytes, str]:
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    current_url = raw_url
+
+    for _ in range(MAX_REDIRECTS + 1):
+        safe_url = _validate_public_url(current_url)
+        req = urllib.request.Request(
+            safe_url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Accept": "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8",
+            },
+        )
+
+        try:
+            with opener.open(req, timeout=URL_FETCH_TIMEOUT) as resp:
+                content_length = resp.headers.get("Content-Length")
+                if content_length and content_length.isdigit() and int(content_length) > MAX_FILE_SIZE:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Image exceeds the 10MB size limit.",
+                    )
+
+                chunks = []
+                total = 0
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_FILE_SIZE:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Image exceeds the 10MB size limit.",
+                        )
+                    chunks.append(chunk)
+
+                contents = b"".join(chunks)
+                if not contents:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="The provided URL returned an empty response.",
+                    )
+
+                # Validate actual image bytes and infer reliable MIME type
+                try:
+                    img = Image.open(io.BytesIO(contents))
+                    img_format = (img.format or "").upper()
+                    img.verify()
+                    img = Image.open(io.BytesIO(contents))
+                    img.load()
+                except (UnidentifiedImageError, Exception):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            "URL did not return a valid image. "
+                            "Please copy and paste a direct image URL."
+                        ),
+                    )
+
+                mime_type = PIL_FORMAT_TO_MIME.get(
+                    img_format,
+                    Image.MIME.get(img_format, "image/png"),
+                )
+                return contents, mime_type
+
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                location = e.headers.get("Location")
+                if not location:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Image server redirected without a target URL.",
+                    )
+                current_url = urllib.parse.urljoin(safe_url, location)
+                continue
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Could not download image (HTTP {e.code} from remote server).",
+            )
+        except urllib.error.URLError as e:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to fetch image from URL: {e.reason}",
+            )
+        except TimeoutError:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Timed out while downloading image from URL.",
+            )
+
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Too many redirects while fetching image URL.",
+    )
 
 model = None
 
@@ -88,6 +259,7 @@ def root():
         "endpoints": {
             "health": "/health",
             "predict": "/predict",
+            "fetch_image": "/fetch-image",
             "docs": "/docs",
         },
     }
@@ -96,6 +268,16 @@ def root():
 @app.get("/health")
 def health_check():
     return {"status": "ok", "model_loaded": model is not None}
+
+
+@app.post("/fetch-image")
+def fetch_image(payload: ImageUrlRequest):
+    """
+    Safely fetches a public image URL server-side (avoiding browser CORS limits),
+    validates that it is a real image under 10MB, and returns its bytes.
+    """
+    contents, mime_type = _download_image_bytes(payload.url)
+    return Response(content=contents, media_type=mime_type)
 
 
 @app.post("/predict")
