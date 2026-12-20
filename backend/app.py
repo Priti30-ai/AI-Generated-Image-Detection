@@ -1,6 +1,7 @@
 import os
 import sys
 import io
+import http.client
 import ipaddress
 import socket
 import urllib.error
@@ -46,6 +47,7 @@ PIL_FORMAT_TO_MIME = {
     "TIFF": "image/tiff",
     "ICO": "image/x-icon",
     "MPO": "image/jpeg",
+    "AVIF": "image/avif",
 }
 
 
@@ -60,7 +62,20 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _validate_public_url(raw_url: str) -> str:
     url = raw_url.strip()
-    parsed = urllib.parse.urlparse(url)
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image URL: URL contains spaces or control characters.",
+        )
+
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image URL format.",
+        )
 
     if parsed.scheme not in ("http", "https"):
         raise HTTPException(
@@ -77,10 +92,10 @@ def _validate_public_url(raw_url: str) -> str:
     try:
         addr_info = socket.getaddrinfo(
             parsed.hostname,
-            parsed.port or (443 if parsed.scheme == "https" else 80),
+            port,
             type=socket.SOCK_STREAM,
         )
-    except socket.gaierror:
+    except (socket.gaierror, UnicodeError):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Could not resolve host '{parsed.hostname}'.",
@@ -189,6 +204,16 @@ def _download_image_bytes(raw_url: str) -> tuple[bytes, str]:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Failed to fetch image from URL: {e.reason}",
+            )
+        except (http.client.InvalidURL, ValueError, UnicodeError) as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid image URL: {str(e)}",
+            )
+        except http.client.HTTPException as e:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Remote server returned an invalid HTTP response: {str(e)}",
             )
         except TimeoutError:
             raise HTTPException(

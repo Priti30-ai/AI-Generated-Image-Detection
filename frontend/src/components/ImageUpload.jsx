@@ -3,8 +3,19 @@ import { predictImage, fetchImageFromUrl } from "../services/api";
 import "../styles/ImageUpload.css";
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
+const SUPPORTED_EXTENSIONS = /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|ico)$/i;
+const MIME_TO_EXT = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/bmp": "bmp",
+  "image/tiff": "tiff",
+  "image/avif": "avif",
+  "image/x-icon": "ico",
+};
 
-// Sample test images (Data URIs for instant testing of real & AI concepts)
+// Sample test images fetched via backend proxy to avoid browser CORS errors
 const SAMPLE_PRESETS = [
   {
     name: "AI Generated Art",
@@ -28,6 +39,7 @@ function ImageUpload({ onPredictionSuccess }) {
   const [selectedFile, setSelectedFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isFetchingImage, setIsFetchingImage] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [isDragActive, setIsDragActive] = useState(false);
   const [imageUrlInput, setImageUrlInput] = useState("");
@@ -64,8 +76,21 @@ function ImageUpload({ onPredictionSuccess }) {
 
     if (!file) return;
 
-    if (!file.type || !file.type.startsWith("image/")) {
+    const mime = (file.type || "").toLowerCase();
+    if (mime === "image/svg+xml" || (!mime && /\.svg$/i.test(file.name || ""))) {
+      setErrorMessage("SVG vector images are not supported. Please use PNG, JPG, WEBP, GIF, or BMP.");
+      return;
+    }
+
+    const hasValidMime = mime.startsWith("image/");
+    const hasValidExt = SUPPORTED_EXTENSIONS.test(file.name || "");
+    if (!hasValidMime && !hasValidExt) {
       setErrorMessage("Please select a valid image format (PNG, JPG, JPEG, WEBP, GIF, BMP).");
+      return;
+    }
+
+    if (file.size === 0) {
+      setErrorMessage("Selected file is empty. Please choose a valid image.");
       return;
     }
 
@@ -79,7 +104,7 @@ function ImageUpload({ onPredictionSuccess }) {
     }
 
     const namedFile = customName
-      ? new File([file], customName, { type: file.type })
+      ? new File([file], customName, { type: file.type || "image/png" })
       : file;
 
     const objectUrl = URL.createObjectURL(namedFile);
@@ -110,6 +135,7 @@ function ImageUpload({ onPredictionSuccess }) {
         if (items[i].type.indexOf("image") !== -1) {
           const blob = items[i].getAsFile();
           if (blob) {
+            stopCamera();
             handleFileSelection(blob, "pasted-image.png");
             break;
           }
@@ -121,7 +147,7 @@ function ImageUpload({ onPredictionSuccess }) {
     return () => {
       window.removeEventListener("paste", handlePaste);
     };
-  }, [handleFileSelection]);
+  }, [handleFileSelection, stopCamera]);
 
   // Attach active camera stream once <video> mounts, or stop camera on tab switch
   useEffect(() => {
@@ -229,18 +255,50 @@ function ImageUpload({ onPredictionSuccess }) {
     }, "image/jpeg", 0.95);
   };
 
+  // Shared helper to extract meaningful error messages from Blob/Axios errors
+  const extractApiError = async (err, fallback) => {
+    if (err.response?.data instanceof Blob) {
+      try {
+        const text = await err.response.data.text();
+        const parsed = JSON.parse(text);
+        if (parsed?.detail) {
+          return parsed.detail;
+        }
+      } catch {
+        // Ignore JSON parse failures and use fallback below
+      }
+    }
+    if (err.response?.data?.detail) {
+      return err.response.data.detail;
+    }
+    if (err.request && !err.response) {
+      return "Failed to connect to backend server. Ensure FastAPI backend is running.";
+    }
+    return err.message || fallback;
+  };
+
   // URL Loader handler
   const handleLoadUrl = async (e) => {
     e.preventDefault();
     const trimmedUrl = imageUrlInput.trim();
-    if (!trimmedUrl) return;
+    if (!trimmedUrl) {
+      setErrorMessage("Please enter an image URL.");
+      return;
+    }
 
-    setIsLoading(true);
+    const isDataImage = trimmedUrl.startsWith("data:image/");
+    const isHttpUrl = /^https?:\/\//i.test(trimmedUrl);
+    if (!isDataImage && !isHttpUrl) {
+      setErrorMessage("Please enter a valid http:// or https:// image URL.");
+      return;
+    }
+
+    setIsFetchingImage(true);
     setErrorMessage("");
 
     try {
       let blob;
-      if (trimmedUrl.startsWith("data:image/")) {
+      if (isDataImage) {
         const response = await fetch(trimmedUrl);
         if (!response.ok) {
           throw new Error("Could not decode the provided image data URL.");
@@ -250,70 +308,49 @@ function ImageUpload({ onPredictionSuccess }) {
         blob = await fetchImageFromUrl(trimmedUrl);
       }
 
-      if (!blob || !blob.type || !blob.type.startsWith("image/")) {
+      const mime = (blob?.type || "").toLowerCase();
+      if (mime === "image/svg+xml") {
+        throw new Error("SVG vector images are not supported. Please use PNG, JPG, WEBP, GIF, or BMP.");
+      }
+      if (!blob || !mime.startsWith("image/")) {
         throw new Error("URL does not point to a valid image.");
       }
 
-      const extMap = {
-        "image/jpeg": "jpg",
-        "image/png": "png",
-        "image/webp": "webp",
-        "image/gif": "gif",
-        "image/bmp": "bmp",
-        "image/tiff": "tiff",
-        "image/avif": "avif",
-      };
-      const ext = extMap[blob.type.toLowerCase()] || "jpg";
+      const ext = MIME_TO_EXT[mime] || "jpg";
       handleFileSelection(blob, `web-image.${ext}`);
       setImageUrlInput("");
     } catch (err) {
       console.error("URL load error:", err);
-      let message = "Failed to load image from URL.";
-
-      if (err.response?.data instanceof Blob) {
-        try {
-          const text = await err.response.data.text();
-          const parsed = JSON.parse(text);
-          if (parsed?.detail) {
-            message = parsed.detail;
-          }
-        } catch {
-          // Ignore JSON parse failures and use fallback below
-        }
-      } else if (err.response?.data?.detail) {
-        message = err.response.data.detail;
-      } else if (err.request && !err.response) {
-        message = "Failed to connect to backend server. Ensure FastAPI backend is running.";
-      } else if (err.message) {
-        message = err.message;
-      }
-
+      const message = await extractApiError(err, "Failed to load image from URL.");
       setErrorMessage(message);
     } finally {
-      setIsLoading(false);
+      setIsFetchingImage(false);
     }
   };
 
-  // Sample Preset loader
+  // Sample Preset loader (uses backend proxy to avoid browser CORS restrictions)
   const handleSelectSample = async (sample) => {
-    setIsLoading(true);
+    if (isFetchingImage || isLoading) return;
+    setIsFetchingImage(true);
     setErrorMessage("");
 
     try {
-      const response = await fetch(sample.url);
-      if (!response.ok) {
-        throw new Error("Could not download sample image.");
-      }
-      const blob = await response.blob();
-      if (!blob.type || !blob.type.startsWith("image/")) {
+      const blob = await fetchImageFromUrl(sample.url);
+      const mime = (blob?.type || "").toLowerCase();
+      if (!blob || !mime.startsWith("image/")) {
         throw new Error("Sample did not return a valid image.");
       }
-      handleFileSelection(blob, `${sample.name.toLowerCase().replace(/\s+/g, "_")}.jpg`);
+      const ext = MIME_TO_EXT[mime] || "jpg";
+      handleFileSelection(blob, `${sample.name.toLowerCase().replace(/\s+/g, "_")}.${ext}`);
     } catch (err) {
       console.error("Failed loading sample:", err);
-      setErrorMessage("Could not load sample image. Please upload a file instead.");
+      const message = await extractApiError(
+        err,
+        "Could not load sample image. Please upload a file instead."
+      );
+      setErrorMessage(message);
     } finally {
-      setIsLoading(false);
+      setIsFetchingImage(false);
     }
   };
 
@@ -448,18 +485,22 @@ function ImageUpload({ onPredictionSuccess }) {
 
       {/* Mode 3: Image URL Input */}
       {!previewUrl && activeTab === "url" && (
-        <form className="url-form" onSubmit={handleLoadUrl}>
+        <form className="url-form" onSubmit={handleLoadUrl} noValidate>
           <input
             type="url"
             placeholder="Paste public image URL (https://...)"
             value={imageUrlInput}
             onChange={(e) => setImageUrlInput(e.target.value)}
             className="url-input"
-            disabled={isLoading}
+            disabled={isFetchingImage}
             required
           />
-          <button type="submit" className="url-btn" disabled={isLoading || !imageUrlInput.trim()}>
-            {isLoading ? "Loading..." : "Load Image"}
+          <button
+            type="submit"
+            className="url-btn"
+            disabled={isFetchingImage || !imageUrlInput.trim()}
+          >
+            {isFetchingImage ? "Loading..." : "Load Image"}
           </button>
         </form>
       )}
@@ -470,8 +511,16 @@ function ImageUpload({ onPredictionSuccess }) {
           {SAMPLE_PRESETS.map((sample, idx) => (
             <div
               key={idx}
-              className="sample-card"
+              className={`sample-card ${isFetchingImage ? "disabled" : ""}`}
               onClick={() => handleSelectSample(sample)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  handleSelectSample(sample);
+                }
+              }}
             >
               <img src={sample.url} alt={sample.name} className="sample-thumb" />
               <div className="sample-info">
@@ -517,7 +566,7 @@ function ImageUpload({ onPredictionSuccess }) {
           type="button"
           className="submit-btn"
           onClick={handleSubmit}
-          disabled={!selectedFile || isLoading}
+          disabled={!selectedFile || isLoading || isFetchingImage}
         >
           {isLoading ? (
             <>
