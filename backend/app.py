@@ -15,7 +15,10 @@ BACKEND_ROOT = os.path.dirname(os.path.abspath(__file__))
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
-from scripts.inference_utils import run_prediction
+try:
+    from backend.scripts.inference_utils import run_prediction
+except ImportError:
+    from scripts.inference_utils import run_prediction
 
 
 # Model path inside backend/model/
@@ -76,9 +79,23 @@ app.add_middleware(
 )
 
 
+@app.get("/")
+def root():
+    return {
+        "service": "AI Generated Image Detection API",
+        "status": "ok",
+        "model_loaded": model is not None,
+        "endpoints": {
+            "health": "/health",
+            "predict": "/predict",
+            "docs": "/docs",
+        },
+    }
+
+
 @app.get("/health")
 def health_check():
-    return {"status": "ok"}
+    return {"status": "ok", "model_loaded": model is not None}
 
 
 @app.post("/predict")
@@ -94,7 +111,13 @@ async def predict_image(file: UploadFile = File(...)):
     # Load model if it is not already loaded
     if model is None:
         if os.path.exists(MODEL_PATH):
-            model = tf.keras.models.load_model(MODEL_PATH)
+            try:
+                model = tf.keras.models.load_model(MODEL_PATH)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"Failed to load model: {str(e)}",
+                )
         else:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -126,10 +149,10 @@ async def predict_image(file: UploadFile = File(...)):
         pil_image = Image.open(io.BytesIO(contents))
         pil_image.verify()
 
-        # Reopen after verify() and convert to RGB
-        pil_image = Image.open(
-            io.BytesIO(contents)
-        ).convert("RGB")
+        # Reopen after verify() and load full image data without premature RGB conversion
+        # so inference_utils can apply EXIF orientation and alpha compositing properly.
+        pil_image = Image.open(io.BytesIO(contents))
+        pil_image.load()
 
     except (UnidentifiedImageError, Exception) as e:
         raise HTTPException(

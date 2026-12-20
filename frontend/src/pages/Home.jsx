@@ -15,6 +15,9 @@ function Home() {
   };
 
   const handleReset = () => {
+    if (previewUrl && previewUrl.startsWith("blob:")) {
+      URL.revokeObjectURL(previewUrl);
+    }
     setPredictionResult(null);
     setPreviewUrl(null);
   };

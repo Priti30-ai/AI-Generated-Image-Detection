@@ -185,7 +185,7 @@ def train(
     acc = float(accuracy_score(y_true, y_pred))
     prec = float(precision_score(y_true, y_pred, zero_division=0))
     rec = float(recall_score(y_true, y_pred, zero_division=0))
-    cm = confusion_matrix(y_true, y_pred).tolist()
+    cm = confusion_matrix(y_true, y_pred, labels=[0, 1]).tolist()
 
     metrics = {
         "accuracy": round(acc, 4),

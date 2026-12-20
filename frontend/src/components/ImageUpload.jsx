@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { predictImage } from "../services/api";
 import "../styles/ImageUpload.css";
 
@@ -36,6 +36,69 @@ function ImageUpload({ onPredictionSuccess }) {
   const fileInputRef = useRef(null);
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const previewUrlRef = useRef(null);
+  const isMountedRef = useRef(true);
+  const activeTabRef = useRef(activeTab);
+
+  useEffect(() => {
+    previewUrlRef.current = previewUrl;
+  }, [previewUrl]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  const stopCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setIsCameraActive(false);
+  }, []);
+
+  const handleFileSelection = useCallback((file, customName) => {
+    setErrorMessage("");
+
+    if (!file) return;
+
+    if (!file.type || !file.type.startsWith("image/")) {
+      setErrorMessage("Please select a valid image format (PNG, JPG, JPEG, WEBP, GIF, BMP).");
+      return;
+    }
+
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setErrorMessage("File size exceeds 10MB. Please choose a smaller image.");
+      return;
+    }
+
+    if (previewUrlRef.current && previewUrlRef.current.startsWith("blob:")) {
+      URL.revokeObjectURL(previewUrlRef.current);
+    }
+
+    const namedFile = customName
+      ? new File([file], customName, { type: file.type })
+      : file;
+
+    const objectUrl = URL.createObjectURL(namedFile);
+    previewUrlRef.current = objectUrl;
+    setSelectedFile(namedFile);
+    setPreviewUrl(objectUrl);
+  }, []);
+
+  // Track mount status and stop camera on unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
+    };
+  }, []);
 
   // Global Clipboard Paste (Ctrl+V) listener
   useEffect(() => {
@@ -58,38 +121,22 @@ function ImageUpload({ onPredictionSuccess }) {
     return () => {
       window.removeEventListener("paste", handlePaste);
     };
-  }, []);
+  }, [handleFileSelection]);
 
-  // Cleanup camera stream on unmount or tab switch
+  // Attach active camera stream once <video> mounts, or stop camera on tab switch
   useEffect(() => {
     if (activeTab !== "camera") {
-      stopCamera();
-    }
-  }, [activeTab]);
-
-  const handleFileSelection = (file, customName) => {
-    setErrorMessage("");
-
-    if (!file) return;
-
-    if (!file.type.startsWith("image/")) {
-      setErrorMessage("Please select a valid image format (PNG, JPG, JPEG, WEBP, GIF, BMP).");
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
       return;
     }
 
-    if (file.size > MAX_FILE_SIZE_BYTES) {
-      setErrorMessage("File size exceeds 10MB. Please choose a smaller image.");
-      return;
+    if (isCameraActive && streamRef.current && videoRef.current) {
+      videoRef.current.srcObject = streamRef.current;
     }
-
-    const namedFile = customName
-      ? new File([file], customName, { type: file.type })
-      : file;
-
-    setSelectedFile(namedFile);
-    const objectUrl = URL.createObjectURL(file);
-    setPreviewUrl(objectUrl);
-  };
+  }, [activeTab, isCameraActive, previewUrl]);
 
   const handleInputChange = (e) => {
     const file = e.target.files?.[0];
@@ -117,9 +164,10 @@ function ImageUpload({ onPredictionSuccess }) {
   };
 
   const handleRemoveFile = () => {
-    if (previewUrl && !previewUrl.startsWith("http")) {
+    if (previewUrl && previewUrl.startsWith("blob:")) {
       URL.revokeObjectURL(previewUrl);
     }
+    previewUrlRef.current = null;
     setSelectedFile(null);
     setPreviewUrl(null);
     setErrorMessage("");
@@ -131,10 +179,21 @@ function ImageUpload({ onPredictionSuccess }) {
   // Live Camera handlers
   const startCamera = async () => {
     setErrorMessage("");
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setErrorMessage("Camera access is not supported in this browser or requires HTTPS/localhost.");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
       });
+      if (!isMountedRef.current || activeTabRef.current !== "camera") {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+      }
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
@@ -146,21 +205,18 @@ function ImageUpload({ onPredictionSuccess }) {
     }
   };
 
-  const stopCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-    }
-    setIsCameraActive(false);
-  };
-
   const captureFrame = () => {
     if (!videoRef.current) return;
 
     const video = videoRef.current;
+    if (!video.videoWidth || !video.videoHeight) {
+      setErrorMessage("Camera feed is still initializing. Please try again in a moment.");
+      return;
+    }
+
     const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth || 640;
-    canvas.height = video.videoHeight || 480;
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
 
     const ctx = canvas.getContext("2d");
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -207,7 +263,13 @@ function ImageUpload({ onPredictionSuccess }) {
 
     try {
       const response = await fetch(sample.url);
+      if (!response.ok) {
+        throw new Error("Could not download sample image.");
+      }
       const blob = await response.blob();
+      if (!blob.type || !blob.type.startsWith("image/")) {
+        throw new Error("Sample did not return a valid image.");
+      }
       handleFileSelection(blob, `${sample.name.toLowerCase().replace(/\s+/g, "_")}.jpg`);
     } catch (err) {
       console.error("Failed loading sample:", err);
@@ -236,7 +298,9 @@ function ImageUpload({ onPredictionSuccess }) {
       console.error("Prediction failed:", err);
       const serverError =
         err.response?.data?.detail ||
-        err.message ||
+        (err.request && !err.response
+          ? "Failed to connect to backend server. Ensure FastAPI backend is running."
+          : err.message) ||
         "Failed to connect to backend server. Ensure FastAPI backend is running.";
       setErrorMessage(serverError);
     } finally {
@@ -252,7 +316,10 @@ function ImageUpload({ onPredictionSuccess }) {
           <button
             type="button"
             className={`tab-btn ${activeTab === "upload" ? "active" : ""}`}
-            onClick={() => setActiveTab("upload")}
+            onClick={() => {
+              stopCamera();
+              setActiveTab("upload");
+            }}
           >
             <span className="tab-icon">📁</span>
             <span className="tab-label">File / Paste</span>
@@ -261,6 +328,7 @@ function ImageUpload({ onPredictionSuccess }) {
             type="button"
             className={`tab-btn ${activeTab === "camera" ? "active" : ""}`}
             onClick={() => {
+              activeTabRef.current = "camera";
               setActiveTab("camera");
               startCamera();
             }}
@@ -271,7 +339,10 @@ function ImageUpload({ onPredictionSuccess }) {
           <button
             type="button"
             className={`tab-btn ${activeTab === "url" ? "active" : ""}`}
-            onClick={() => setActiveTab("url")}
+            onClick={() => {
+              stopCamera();
+              setActiveTab("url");
+            }}
           >
             <span className="tab-icon">🌐</span>
             <span className="tab-label">Image URL</span>
@@ -279,7 +350,10 @@ function ImageUpload({ onPredictionSuccess }) {
           <button
             type="button"
             className={`tab-btn ${activeTab === "samples" ? "active" : ""}`}
-            onClick={() => setActiveTab("samples")}
+            onClick={() => {
+              stopCamera();
+              setActiveTab("samples");
+            }}
           >
             <span className="tab-icon">✨</span>
             <span className="tab-label">Samples</span>
